@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dezenas Premiadas</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --ok:#22c55e; --no:#475569; --warn:#f59e0b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--txt); padding:12px; }
+  h1 { font-size:18px; margin:0 0 10px; }
+  .card { background:var(--card); border-radius:12px; padding:12px; margin-bottom:12px; }
+  .cam { position:relative; width:100%; background:#000; border-radius:10px; overflow:hidden; aspect-ratio:3/4; }
+  .cam video { width:100%; height:100%; object-fit:cover; display:block; }
+  .guide { position:absolute; left:20%; top:7.5%; width:60%; height:85%; border:3px solid #34d399; border-radius:12px; box-shadow:0 0 0 999px rgba(0,0,0,.45); pointer-events:none; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  button, .btn { background:#2563eb; color:#fff; border:0; border-radius:8px; padding:10px 14px; font-size:15px; cursor:pointer; }
+  button.sec, .btn.sec { background:#334155; }
+  button.red { background:#b91c1c; }
+  textarea { width:100%; background:#0f172a; color:var(--txt); border:1px solid #334155; border-radius:8px; padding:8px; font-size:14px; min-height:70px; }
+  .status { font-size:13px; opacity:.85; margin-top:8px; min-height:18px; }
+  .group h2 { margin:0 0 6px; font-size:16px; display:flex; justify-content:space-between; align-items:center; }
+  .badge { font-size:13px; padding:3px 8px; border-radius:999px; background:#334155; }
+  .badge.win { background:var(--ok); color:#052e16; font-weight:700; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; min-height:34px; }
+  .chip { width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-weight:600; background:var(--no); user-select:none; }
+  .chip.hit { background:var(--ok); color:#052e16; }
+  .chip.add { background:transparent; border:2px dashed #64748b; color:#94a3b8; }
+  .win-banner { display:none; background:var(--ok); color:#052e16; font-weight:800; font-size:20px; text-align:center; padding:14px; border-radius:12px; margin-bottom:12px; }
+  small { opacity:.7; }
+  input[type=file] { display:none; }
+</style>
+</head>
+<body>
+<h1>🎯 Dezenas Premiadas</h1>
+
+<div id="winBanner" class="win-banner"></div>
+
+<div class="card">
+  <div class="cam" id="cam">
+    <video id="video" autoplay playsinline muted></video>
+    <div class="guide"></div>
+  </div>
+  <div class="row">
+    <button id="btnCam">📷 Abrir câmera</button>
+    <button id="btnScan" class="sec">Escanear agora</button>
+    <button id="btnAuto" class="sec">Auto: desligado</button>
+    <label class="btn sec" for="file">🖼️ Enviar print</label>
+    <input id="file" type="file" accept="image/*">
+    <button id="btnClear" class="red">Limpar</button>
+  </div>
+  <div class="status" id="status">Enquadre UMA coluna de título (com A, B e C) dentro da moldura verde.</div>
+</div>
+
+<div id="groups"></div>
+
+<div class="card">
+  <b>As 30 dezenas mais chamadas</b>
+  <textarea id="called"></textarea>
+  <div class="row"><button id="btnSave" class="sec">Salvar lista</button></div>
+  <small id="calledInfo"></small>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+const DEFAULT_CALLED = "01,02,06,08,09,10,11,12,13,14,16,17,18,19,20,23,24,25,26,27,28,29,30,32,37,39,48,49,56,60";
+const LETTERS = ['A','B','C'];
+const CONFIRM_HITS = 2;          // quantas leituras para confirmar uma dezena
+const SCAN_INTERVAL_MS = 1200;
+
+const $ = id => document.getElementById(id);
+const video = $('video'), statusEl = $('status');
+
+let called = new Set();
+let hits = { A:{}, B:{}, C:{} };   // dezena -> nº de leituras
+let removed = { A:new Set(), B:new Set(), C:new Set() };
+let manual = { A:new Set(), B:new Set(), C:new Set() };
+let worker = null, scanning = false, autoTimer = null, stream = null, alerted = false;
+
+/* ---------- lista das 30 ---------- */
+function parseNums(text){
+  return (text.match(/\d+/g) || []).map(Number).filter(n => n>=1 && n<=60);
+}
+function loadCalled(){
+  const t = localStorage.getItem('called') || DEFAULT_CALLED;
+  $('called').value = t;
+  applyCalled();
+}
+function applyCalled(){
+  const nums = parseNums($('called').value);
+  called = new Set(nums);
+  $('calledInfo').textContent = `${called.size} dezenas carregadas.`;
+  render();
+}
+$('btnSave').onclick = () => {
+  localStorage.setItem('called', $('called').value);
+  applyCalled();
+};
+
+/* ---------- câmera ---------- */
+$('btnCam').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    video.addEventListener('loadedmetadata', fitCam, { once:true });
+    fitCam();
+    setStatus('Câmera aberta. Toque em "Escanear agora" ou ligue o modo Auto.');
+  } catch (e) {
+    setStatus('Erro ao abrir câmera: ' + e.message + ' (a página precisa estar em HTTPS e com permissão).');
+  }
+};
+function fitCam(){
+  if (video.videoWidth) $('cam').style.aspectRatio = video.videoWidth + '/' + video.videoHeight;
+}
+function setStatus(t){ statusEl.textContent = t; }
+
+$('btnAuto').onclick = () => {
+  if (autoTimer) {
+    clearInterval(autoTimer); autoTimer = null;
+    $('btnAuto').textContent = 'Auto: desligado';
+  } else {
+    autoTimer = setInterval(() => scanFrame(1), SCAN_INTERVAL_MS);
+    $('btnAuto').textContent = 'Auto: ligado';
+  }
+};
+$('btnScan').onclick = () => scanFrame(1);
+
+$('btnClear').onclick = () => {
+  hits = { A:{}, B:{}, C:{} };
+  removed = { A:new Set(), B:new Set(), C:new Set() };
+  manual = { A:new Set(), B:new Set(), C:new Set() };
+  alerted = false;
+  render();
+  setStatus('Leituras limpas. Aponte para o próximo título.');
+};
+
+/* ---------- upload de print ---------- */
+$('file').onchange = async (ev) => {
+  const f = ev.target.files[0];
+  if (!f) return;
+  const img = new Image();
+  img.src = URL.createObjectURL(f);
+  await img.decode();
+  const c = document.createElement('canvas');
+  const scale = Math.min(1, 1600 / img.width);
+  c.width = img.width * scale; c.height = img.height * scale;
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  await runOcr(c, CONFIRM_HITS); // print é nítido: confirma de uma vez
+  ev.target.value = '';
+};
+
+/* ---------- OCR ---------- */
+async function getWorker(){
+  if (worker) return worker;
+  setStatus('Carregando leitor de texto (primeira vez demora um pouco)...');
+  worker = await Tesseract.createWorker('eng');
+  await worker.setParameters({ tessedit_pageseg_mode: '11' });
+  return worker;
+}
+
+function captureGuide(){
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return null;
+  const sx = vw*0.20, sy = vh*0.075, sw = vw*0.60, sh = vh*0.85;
+  const scale = Math.min(2, 1400 / sh);
+  const c = document.createElement('canvas');
+  c.width = Math.round(sw*scale); c.height = Math.round(sh*scale);
+  const ctx = c.getContext('2d');
+  ctx.filter = 'grayscale(1) contrast(1.4)';
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+
+async function scanFrame(weight){
+  if (scanning) return;
+  const c = captureGuide();
+  if (!c) { setStatus('Abra a câmera primeiro.'); return; }
+  await runOcr(c, weight);
+}
+
+async function runOcr(canvas, weight){
+  if (scanning) return;
+  scanning = true;
+  try {
+    const w = await getWorker();
+    setStatus('Lendo...');
+    const { data } = await w.recognize(canvas);
+    const groups = extractGroups(data.words || []);
+    let total = 0;
+    for (const L of LETTERS) {
+      for (const n of groups[L]) {
+        hits[L][n] = (hits[L][n] || 0) + weight;
+        total++;
+      }
+    }
+    setStatus(`Leitura concluída: ${total} dezenas reconhecidas neste quadro.`);
+    render();
+  } catch (e) {
+    setStatus('Erro no OCR: ' + e.message);
+  } finally { scanning = false; }
+}
+
+function normalizeToken(t){
+  return t.trim().replace(/[Oo]/g,'0').replace(/[Il|]/g,'1').replace(/[^0-9]/g,'');
+}
+
+function extractGroups(words){
+  const nums = [];     // {n, cx, cy, h}
+  const heads = [];    // {letter, cy}
+  const letterWords = words.filter(w => /^[ABC]$/.test(w.text.trim()));
+
+  for (const w of words) {
+    const t = w.text.trim();
+    const b = w.bbox, cy = (b.y0+b.y1)/2, cx = (b.x0+b.x1)/2, h = b.y1-b.y0;
+    if (/^comb/i.test(t)) {
+      const cand = letterWords
+        .filter(l => Math.abs((l.bbox.y0+l.bbox.y1)/2 - cy) < h && l.bbox.x0 >= b.x0)
+        .sort((a,b2) => a.bbox.x0 - b2.bbox.x0)[0];
+      if (cand) heads.push({ letter: cand.text.trim(), cy });
+      continue;
+    }
+    const d = normalizeToken(t);
+    if (!d) continue;
+    if (d.length === 2) {
+      const n = Number(d);
+      if (n>=1 && n<=60) nums.push({ n, cx, cy, h });
+    } else if (d.length >= 4 && d.length % 2 === 0) {
+      // tokens colados, ex: "0102"
+      const parts = d.match(/../g);
+      parts.forEach((p,i) => {
+        const n = Number(p);
+        if (n>=1 && n<=60) nums.push({ n, cx: b.x0 + (b.x1-b.x0)*(i+0.5)/parts.length, cy, h });
+      });
+    }
+  }
+
+  const out = { A:new Set(), B:new Set(), C:new Set() };
+
+  if (heads.length >= 3) {
+    heads.sort((a,b) => a.cy - b.cy);
+    for (const x of nums) {
+      let cur = null;
+      for (const hd of heads) if (hd.cy <= x.cy) cur = hd;
+      if (cur && out[cur.letter]) out[cur.letter].add(x.n);
+    }
+  } else {
+    // sem títulos detectados: ordem de leitura, 20 por grupo
+    const hs = nums.map(x=>x.h).sort((a,b)=>a-b);
+    const med = hs.length ? hs[Math.floor(hs.length/2)] : 20;
+    nums.sort((a,b) => {
+      const ra = Math.round(a.cy/(med*0.8)), rb = Math.round(b.cy/(med*0.8));
+      return ra - rb || a.cx - b.cx;
+    });
+    nums.slice(0,60).forEach((x,i) => out[LETTERS[Math.floor(i/20)]].add(x.n));
+  }
+  return out;
+}
+
+/* ---------- resultado ---------- */
+function confirmed(L){
+  const s = new Set();
+  for (const [n,c] of Object.entries(hits[L])) if (c >= CONFIRM_HITS && !removed[L].has(+n)) s.add(+n);
+  manual[L].forEach(n => s.add(n));
+  return [...s].sort((a,b)=>a-b);
+}
+
+function render(){
+  const box = $('groups'); box.innerHTML = '';
+  let winners = [];
+  for (const L of LETTERS) {
+    const list = confirmed(L);
+    const match = list.filter(n => called.has(n)).length;
+    const win = list.length >= 20 && match >= 20;
+    if (win) winners.push(L);
+
+    const div = document.createElement('div');
+    div.className = 'card group';
+    div.innerHTML = `<h2>Combinação ${L}
+      <span class="badge ${win?'win':''}">${win?'SORTEADO! ':''}${match}/20 chamadas · ${list.length} lidas</span></h2>`;
+    const chips = document.createElement('div'); chips.className = 'chips';
+    list.forEach(n => {
+      const c = document.createElement('div');
+      c.className = 'chip' + (called.has(n) ? ' hit' : '');
+      c.textContent = String(n).padStart(2,'0');
+      c.title = 'Toque para remover';
+      c.onclick = () => { removed[L].add(n); manual[L].delete(n); render(); };
+      chips.appendChild(c);
+    });
+    const add = document.createElement('div');
+    add.className = 'chip add'; add.textContent = '+';
+    add.onclick = () => {
+      const v = Number(prompt('Dezena para adicionar (1-60):'));
+      if (v>=1 && v<=60) { manual[L].add(v); removed[L].delete(v); render(); }
+    };
+    chips.appendChild(add);
+    div.appendChild(chips);
+    box.appendChild(div);
+  }
+
+  const banner = $('winBanner');
+  if (winners.length) {
+    banner.style.display = 'block';
+    banner.textContent = '🎉 TÍTULO SORTEADO — Combinação ' + winners.join(', ');
+    if (!alerted) {
+      alerted = true;
+      if (navigator.vibrate) navigator.vibrate([300,150,300,150,600]);
+      beep();
+    }
+  } else {
+    banner.style.display = 'none';
+    alerted = false;
+  }
+}
+
+function beep(){
+  try {
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.connect(g); g.connect(ac.destination);
+    o.frequency.value = 880; g.gain.value = 0.2;
+    o.start(); o.stop(ac.currentTime + 0.5);
+  } catch(e) {}
+}
+
+loadCalled();
+</script>
+</body>
+</html>
